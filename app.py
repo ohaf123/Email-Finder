@@ -12,7 +12,6 @@ import streamlit as st
 
 st.set_page_config(page_title="Deep IG Lead, Email & Social Intelligence", layout="wide")
 
-# Thread-safe lock so search engines never get hammered simultaneously
 SEARCH_LOCK = threading.Lock()
 
 EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
@@ -51,8 +50,10 @@ COUNTRY_SIGNALS = {
     "Nigeria": [r"\bnigeria\b", r"\blagos\b", r"\babuja\b", r"\.ng\b", r"\+234"],
 }
 
+
 def get_headers():
     return {"User-Agent": random.choice(USER_AGENTS), "Accept-Language": "en-US,en;q=0.9"}
+
 
 def clean_handle(raw_value: str) -> str:
     text = str(raw_value).strip()
@@ -60,10 +61,10 @@ def clean_handle(raw_value: str) -> str:
     text = text.split("?")[0].strip("/").lstrip("@")
     return text
 
+
 def extract_valid_emails(text: str) -> list[str]:
     if not text:
         return []
-    # Normalize common obfuscations like "name [at] gmail [dot] com"
     normalized = re.sub(r"\s*[\[\(]?\s*at\s*[\]\)]?\s*", "@", text, flags=re.I)
     normalized = re.sub(r"\s*[\[\(]?\s*dot\s*[\]\)]?\s*", ".", normalized, flags=re.I)
     found = EMAIL_REGEX.findall(normalized)
@@ -82,6 +83,7 @@ def extract_valid_emails(text: str) -> list[str]:
             valid.append(email_lower)
     return valid
 
+
 def detect_country(text: str) -> str:
     if not text:
         return "Unknown"
@@ -98,20 +100,20 @@ def detect_country(text: str) -> str:
         return "Unknown"
     return max(scores, key=scores.get)
 
+
 def classify_url(url: str, socials: dict):
     u = url.lower()
     if "instagram.com" in u:
         return
     elif "facebook.com" in u and not socials["Facebook"]:
         socials["Facebook"] = url
-    elif "linktr.ee" in u or "beacons.ai" in u or "stan.store" in u or "hoo.be" in u or "bio.link" in u or "linkin.bio" in u or "taplink" in u:
+    elif any(k in u for k in ["linktr.ee", "beacons.ai", "stan.store", "hoo.be", "bio.link", "linkin.bio", "taplink"]):
         if not socials["Linktree_Bio"]:
             socials["Linktree_Bio"] = url
     elif "linkedin.com" in u and not socials["LinkedIn"]:
         socials["LinkedIn"] = url
-    elif "youtube.com" in u or "youtu.be" in u:
-        if not socials["YouTube"]:
-            socials["YouTube"] = url
+    elif ("youtube.com" in u or "youtu.be" in u) and not socials["YouTube"]:
+        socials["YouTube"] = url
     elif "tiktok.com" in u and not socials["TikTok"]:
         socials["TikTok"] = url
     elif ("twitter.com" in u or "x.com" in u) and not socials["X_Twitter"]:
@@ -119,12 +121,11 @@ def classify_url(url: str, socials: dict):
     elif "threads.net" in u and not socials["Threads"]:
         socials["Threads"] = url
     else:
-        # Personal/business website
         if not socials["Website"]:
             socials["Website"] = url
 
+
 def safe_ddgs_search(query: str, max_results: int = 6) -> list[dict]:
-    """Thread-safe search with automatic retry & backoff to avoid rate limits."""
     for attempt in range(3):
         try:
             with SEARCH_LOCK:
@@ -135,8 +136,8 @@ def safe_ddgs_search(query: str, max_results: int = 6) -> list[dict]:
             time.sleep(1.5 * (attempt + 1))
     return []
 
+
 def scrape_page_deep(url: str) -> tuple[list[str], list[str], str]:
-    """Visits a public page (Linktree, personal site, etc.) and extracts emails, outbound links, and text."""
     try:
         resp = requests.get(url, headers=get_headers(), timeout=8, allow_redirects=True)
         if resp.status_code != 200:
@@ -159,6 +160,7 @@ def scrape_page_deep(url: str) -> tuple[list[str], list[str], str]:
     except Exception:
         return [], [], ""
 
+
 def research_account(handle: str, extra_name: str = "") -> dict:
     clean = clean_handle(handle)
     socials = {
@@ -173,8 +175,11 @@ def research_account(handle: str, extra_name: str = "") -> dict:
     }
     if not clean:
         return {
-            "Handle": handle, "Email": "", "Email_Source": "Invalid handle",
-            "Country": "Unknown", **socials
+            "Handle": handle,
+            "Email": "",
+            "Email_Source": "Invalid handle",
+            "Country": "Unknown",
+            **socials
         }
 
     found_emails = []
@@ -184,13 +189,10 @@ def research_account(handle: str, extra_name: str = "") -> dict:
 
     name_part = f' "{extra_name.strip()}"' if extra_name and str(extra_name).strip() else ""
 
-    # Query 1: Broad profile, Linktree, email & bio discovery
     q1 = f'"{clean}"{name_part} (instagram OR linktr.ee OR beacons.ai OR email OR "@gmail.com" OR contact)'
-    # Query 2: Cross-platform social & Facebook About lookup
     q2 = f'"{clean}"{name_part} (site:facebook.com OR site:linktr.ee OR site:youtube.com OR site:linkedin.com OR site:tiktok.com)'
 
     results = safe_ddgs_search(q1, max_results=7)
-    # Only run second query if we still don't have an email or enough links
     if len(results) < 4 or not any(extract_valid_emails(r.get("body", "")) for r in results):
         results.extend(safe_ddgs_search(q2, max_results=5))
 
@@ -211,9 +213,25 @@ def research_account(handle: str, extra_name: str = "") -> dict:
             found_emails = snippet_emails
             email_source = href or "Search Snippet"
 
-    # Prioritize Linktree / Bio pages and personal websites for deep scanning
     prioritized_urls = []
     for key in ["Linktree_Bio", "Website", "YouTube", "Facebook"]:
         if socials[key] and socials[key] not in prioritized_urls:
             prioritized_urls.append(socials[key])
+
     for u in urls_to_scan:
+        if u not in prioritized_urls and not any(bad in u.lower() for bad in ["instagram.com", "tiktok.com", "linkedin.com"]):
+            prioritized_urls.append(u)
+
+    for url in prioritized_urls[:4]:
+        page_emails, out_links, page_text = scrape_page_deep(url)
+        collected_text.append(page_text)
+
+        for link in out_links:
+            classify_url(link, socials)
+
+        if page_emails and not found_emails:
+            found_emails = page_emails
+            email_source = url
+
+        if any(b in url.lower() for b in ["linktr.ee", "beacons.ai", "stan.store"]) and not found_emails:
+            for sub_link in out_links[:3]:
