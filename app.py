@@ -117,6 +117,7 @@ def scrape_page_deep(url):
     except Exception:
         return [], [], ""
 
+
 def research_account(handle, extra_name=""):
     clean = clean_handle(handle)
     socials = {"Website": "", "Linktree_Bio": "", "Facebook": "", "LinkedIn": "", "YouTube": "", "TikTok": "", "X_Twitter": "", "Threads": ""}
@@ -175,10 +176,34 @@ st.title("Deep IG Lead, Email, Social & Country Research Portal")
 uploaded_file = st.file_uploader("Upload CSV or Excel File", type=["csv", "xlsx"])
 if uploaded_file:
     df = pd.read_csv(uploaded_file) if uploaded_file.name.endswith(".csv") else pd.read_excel(uploaded_file)
-    st.write(f"**Loaded {len(df):,} rows.** Preview:")
-    st.dataframe(df.head(5), use_container_width=True)
     c1, c2, c3, c4 = st.columns(4)
     handle_col = c1.selectbox("Instagram Handle Column *", df.columns)
     name_col = c2.selectbox("Full / Business Name Column (Optional)", ["(None)"] + list(df.columns))
     start_row = c3.number_input("Start Row (0-indexed)", 0, max(0, len(df) - 1), 0)
     batch_size = c4.number_input("Batch Size", 1, 5000, min(100, len(df)))
+    workers = st.slider("Parallel Website Deep-Scan Workers", 2, 12, 8)
+    run_btn = st.button("Start Deep Multi-Platform Research", type="primary")
+    st.write(f"**Loaded {len(df):,} rows.** Preview:")
+    st.dataframe(df.head(5), use_container_width=True)
+    if run_btn:
+        end_row = min(start_row + batch_size, len(df))
+        subset = df.iloc[start_row:end_row].copy()
+        handles = subset[handle_col].fillna("").tolist()
+        names = subset[name_col].fillna("").tolist() if name_col != "(None)" else [""] * len(handles)
+        results_map, prog, status, t0 = {}, st.progress(0), st.empty(), time.time()
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {ex.submit(research_account, h, n): i for i, (h, n) in enumerate(zip(handles, names))}
+            for done, fut in enumerate(as_completed(futs), 1):
+                results_map[futs[fut]] = fut.result()
+                prog.progress(done / len(handles))
+                status.text(f"Processed {done} / {len(handles)} accounts ({time.time() - t0:.1f}s)...")
+        res_df = pd.DataFrame([results_map[i] for i in range(len(handles))])
+        for col in ["Email", "Email_Source", "Country", "Website", "Linktree_Bio", "Facebook", "LinkedIn", "YouTube", "TikTok", "X_Twitter", "Threads"]:
+            subset[col] = res_df[col].values
+        st.success(f"Done! Found emails for **{(subset['Email'] != '').sum()} / {len(subset)}** accounts.")
+        display_df = subset[subset["Email"] != ""] if st.checkbox("Show only rows where an Email was found") else subset
+        st.dataframe(display_df, use_container_width=True)
+        d1, d2 = st.columns(2)
+        d1.download_button("Download Full Enriched CSV", subset.to_csv(index=False).encode("utf-8"), f"enriched_full_{start_row}_to_{end_row}.csv", "text/csv")
+        emails_df = subset[subset["Email"] != ""]
+        d2.download_button(f"Download Emails-Only CSV ({len(emails_df)} leads)", emails_df.to_csv(index=False).encode("utf-8"), f"emails_only_{start_row}_to_{end_row}.csv", "text/csv")
