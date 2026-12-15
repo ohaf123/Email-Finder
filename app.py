@@ -1,5 +1,8 @@
 import re
 import time
+import random
+import threading
+from urllib.parse import urlparse, unquote
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import pandas as pd
 import requests
@@ -7,17 +10,49 @@ from bs4 import BeautifulSoup
 from ddgs import DDGS
 import streamlit as st
 
-st.set_page_config(page_title="IG Public Email & Source Finder", layout="wide")
+st.set_page_config(page_title="Deep IG Lead, Email & Social Intelligence", layout="wide")
+
+# Thread-safe lock so search engines never get hammered simultaneously
+SEARCH_LOCK = threading.Lock()
 
 EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 IGNORED_DOMAINS = {
-    "sentry.io", "wixpress.com", "example.com", "domain.com",
-    "email.com", "instagram.com", "facebook.com", "twitter.com"
+    "sentry.io", "wixpress.com", "example.com", "domain.com", "email.com",
+    "instagram.com", "facebook.com", "twitter.com", "x.com", "tiktok.com",
+    "youtube.com", "linkedin.com", "threads.net", "linktr.ee", "google.com",
+    "schema.org", "w3.org", "apple.com", "amazon.com", "cloudflare.com"
 }
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0 Safari/537.36"
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".css", ".js")
+
+USER_AGENTS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+]
+
+COUNTRY_SIGNALS = {
+    "United States": [r"\busa\b", r"\bu\.s\.a?\b", r"\bunited states\b", r"\bnyc\b", r"\blos angeles\b", r"\bmiami\b", r"\btexas\b", r"\bcalifornia\b", r"\bnew york\b", r"\bchicago\b", r"\batlanta\b", r"\bflorida\b", r"\+1[\s\-\(]?\d{3}"],
+    "United Kingdom": [r"\buk\b", r"\bu\.k\.\b", r"\bunited kingdom\b", r"\blondon\b", r"\bmanchester\b", r"\bbirmingham\b", r"\bengland\b", r"\bscotland\b", r"\.co\.uk\b", r"\+44"],
+    "Canada": [r"\bcanada\b", r"\btoronto\b", r"\bvancouver\b", r"\bmontreal\b", r"\bcalgary\b", r"\bontario\b", r"\.ca\b"],
+    "Australia": [r"\baustralia\b", r"\bsydney\b", r"\bmelbourne\b", r"\bbrisbane\b", r"\bperth\b", r"\.com\.au\b", r"\+61"],
+    "UAE": [r"\buae\b", r"\bdubai\b", r"\babu dhabi\b", r"\bemirates\b", r"\.ae\b", r"\+971"],
+    "India": [r"\bindia\b", r"\bmumbai\b", r"\bdelhi\b", r"\bbangalore\b", r"\bbengaluru\b", r"\bhyderabad\b", r"\.in\b", r"\+91"],
+    "Pakistan": [r"\bpakistan\b", r"\bkarachi\b", r"\blahore\b", r"\bislamabad\b", r"\brawalpindi\b", r"\.pk\b", r"\+92"],
+    "Germany": [r"\bgermany\b", r"\bberlin\b", r"\bmunich\b", r"\bhamburg\b", r"\bdeutschland\b", r"\.de\b", r"\+49"],
+    "France": [r"\bfrance\b", r"\bparis\b", r"\blyon\b", r"\.fr\b", r"\+33"],
+    "Spain": [r"\bspain\b", r"\bmadrid\b", r"\bbarcelona\b", r"\bespaña\b", r"\.es\b", r"\+34"],
+    "Italy": [r"\bitaly\b", r"\bmilan\b", r"\brome\b", r"\bitalia\b", r"\.it\b", r"\+39"],
+    "Brazil": [r"\bbrazil\b", r"\bbrasil\b", r"\bsao paulo\b", r"\brio de janeiro\b", r"\.com\.br\b", r"\+55"],
+    "Mexico": [r"\bmexico\b", r"\bméxico\b", r"\bcdmx\b", r"\.com\.mx\b", r"\+52"],
+    "Saudi Arabia": [r"\bsaudi\b", r"\briyadh\b", r"\bjeddah\b", r"\bksa\b", r"\.sa\b", r"\+966"],
+    "South Africa": [r"\bsouth africa\b", r"\bjohannesburg\b", r"\bcape town\b", r"\.co\.za\b", r"\+27"],
+    "Philippines": [r"\bphilippines\b", r"\bmanila\b", r"\.ph\b", r"\+63"],
+    "Indonesia": [r"\bindonesia\b", r"\bjakarta\b", r"\bbali\b", r"\.id\b", r"\+62"],
+    "Nigeria": [r"\bnigeria\b", r"\blagos\b", r"\babuja\b", r"\.ng\b", r"\+234"],
 }
 
+def get_headers():
+    return {"User-Agent": random.choice(USER_AGENTS), "Accept-Language": "en-US,en;q=0.9"}
 
 def clean_handle(raw_value: str) -> str:
     text = str(raw_value).strip()
@@ -25,149 +60,160 @@ def clean_handle(raw_value: str) -> str:
     text = text.split("?")[0].strip("/").lstrip("@")
     return text
 
-
 def extract_valid_emails(text: str) -> list[str]:
-    found = EMAIL_REGEX.findall(text or "")
+    if not text:
+        return []
+    # Normalize common obfuscations like "name [at] gmail [dot] com"
+    normalized = re.sub(r"\s*[\[\(]?\s*at\s*[\]\)]?\s*", "@", text, flags=re.I)
+    normalized = re.sub(r"\s*[\[\(]?\s*dot\s*[\]\)]?\s*", ".", normalized, flags=re.I)
+    found = EMAIL_REGEX.findall(normalized)
     valid = []
     for email in found:
-        email_lower = email.lower()
-        domain = email_lower.split("@")[-1]
-        if domain not in IGNORED_DOMAINS and not email_lower.endswith((".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")):
-            if email_lower not in valid:
-                valid.append(email_lower)
+        email_lower = email.lower().strip(".,;:!?()[]<>\"'")
+        if email_lower.endswith(IMAGE_EXTS):
+            continue
+        parts = email_lower.split("@")
+        if len(parts) != 2:
+            continue
+        user_part, domain = parts
+        if domain in IGNORED_DOMAINS or "." not in domain or len(user_part) < 2:
+            continue
+        if email_lower not in valid:
+            valid.append(email_lower)
     return valid
 
+def detect_country(text: str) -> str:
+    if not text:
+        return "Unknown"
+    low = text.lower()
+    scores = {}
+    for country, patterns in COUNTRY_SIGNALS.items():
+        score = 0
+        for pat in patterns:
+            if re.search(pat, low):
+                score += 1
+        if score > 0:
+            scores[country] = score
+    if not scores:
+        return "Unknown"
+    return max(scores, key=scores.get)
 
-def scan_webpage_for_email(url: str) -> list[str]:
+def classify_url(url: str, socials: dict):
+    u = url.lower()
+    if "instagram.com" in u:
+        return
+    elif "facebook.com" in u and not socials["Facebook"]:
+        socials["Facebook"] = url
+    elif "linktr.ee" in u or "beacons.ai" in u or "stan.store" in u or "hoo.be" in u or "bio.link" in u or "linkin.bio" in u or "taplink" in u:
+        if not socials["Linktree_Bio"]:
+            socials["Linktree_Bio"] = url
+    elif "linkedin.com" in u and not socials["LinkedIn"]:
+        socials["LinkedIn"] = url
+    elif "youtube.com" in u or "youtu.be" in u:
+        if not socials["YouTube"]:
+            socials["YouTube"] = url
+    elif "tiktok.com" in u and not socials["TikTok"]:
+        socials["TikTok"] = url
+    elif ("twitter.com" in u or "x.com" in u) and not socials["X_Twitter"]:
+        socials["X_Twitter"] = url
+    elif "threads.net" in u and not socials["Threads"]:
+        socials["Threads"] = url
+    else:
+        # Personal/business website
+        if not socials["Website"]:
+            socials["Website"] = url
+
+def safe_ddgs_search(query: str, max_results: int = 6) -> list[dict]:
+    """Thread-safe search with automatic retry & backoff to avoid rate limits."""
+    for attempt in range(3):
+        try:
+            with SEARCH_LOCK:
+                time.sleep(random.uniform(0.35, 0.75))
+                with DDGS() as ddgs:
+                    return list(ddgs.text(query, max_results=max_results))
+        except Exception:
+            time.sleep(1.5 * (attempt + 1))
+    return []
+
+def scrape_page_deep(url: str) -> tuple[list[str], list[str], str]:
+    """Visits a public page (Linktree, personal site, etc.) and extracts emails, outbound links, and text."""
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=7)
+        resp = requests.get(url, headers=get_headers(), timeout=8, allow_redirects=True)
         if resp.status_code != 200:
-            return []
+            return [], [], ""
         soup = BeautifulSoup(resp.text, "html.parser")
         emails = []
+        outbound_links = []
 
-        # Check mailto links first
         for a in soup.find_all("a", href=True):
-            if a["href"].lower().startswith("mailto:"):
-                addr = a["href"].split(":", 1)[1].split("?")[0].strip()
+            href = a["href"].strip()
+            if href.lower().startswith("mailto:"):
+                addr = unquote(href.split(":", 1)[1].split("?")[0]).strip()
                 emails.extend(extract_valid_emails(addr))
+            elif href.startswith("http"):
+                outbound_links.append(href)
 
-        # Check visible page text
-        emails.extend(extract_valid_emails(soup.get_text(" ", strip=True)))
-        return list(dict.fromkeys(emails))
+        visible_text = soup.get_text(" ", strip=True)
+        emails.extend(extract_valid_emails(visible_text))
+        return list(dict.fromkeys(emails)), list(dict.fromkeys(outbound_links)), visible_text[:4000]
     except Exception:
-        return []
+        return [], [], ""
 
-
-def research_handle(handle: str, deep_scan_links: bool = True) -> dict:
+def research_account(handle: str, extra_name: str = "") -> dict:
     clean = clean_handle(handle)
+    socials = {
+        "Website": "",
+        "Linktree_Bio": "",
+        "Facebook": "",
+        "LinkedIn": "",
+        "YouTube": "",
+        "TikTok": "",
+        "X_Twitter": "",
+        "Threads": ""
+    }
     if not clean:
-        return {"Handle": handle, "Email": "", "Source": "Invalid handle"}
+        return {
+            "Handle": handle, "Email": "", "Email_Source": "Invalid handle",
+            "Country": "Unknown", **socials
+        }
 
-    queries = [
-        f'"{clean}" instagram email',
-        f'"@{clean}" "@gmail.com" OR "@yahoo.com" OR "contact"'
-    ]
+    found_emails = []
+    email_source = ""
+    collected_text = []
+    urls_to_scan = []
 
-    candidate_urls = []
+    name_part = f' "{extra_name.strip()}"' if extra_name and str(extra_name).strip() else ""
 
-    try:
-        with DDGS() as ddgs:
-            for q in queries:
-                results = list(ddgs.text(q, max_results=5))
-                for r in results:
-                    title = r.get("title", "")
-                    body = r.get("body", "")
-                    href = r.get("href", "")
+    # Query 1: Broad profile, Linktree, email & bio discovery
+    q1 = f'"{clean}"{name_part} (instagram OR linktr.ee OR beacons.ai OR email OR "@gmail.com" OR contact)'
+    # Query 2: Cross-platform social & Facebook About lookup
+    q2 = f'"{clean}"{name_part} (site:facebook.com OR site:linktr.ee OR site:youtube.com OR site:linkedin.com OR site:tiktok.com)'
 
-                    # 1. Check search snippet directly
-                    snippet_emails = extract_valid_emails(f"{title} {body}")
-                    if snippet_emails:
-                        return {
-                            "Handle": clean,
-                            "Email": ", ".join(snippet_emails[:2]),
-                            "Source": href or "Web Search Snippet"
-                        }
+    results = safe_ddgs_search(q1, max_results=7)
+    # Only run second query if we still don't have an email or enough links
+    if len(results) < 4 or not any(extract_valid_emails(r.get("body", "")) for r in results):
+        results.extend(safe_ddgs_search(q2, max_results=5))
 
-                    if href and "instagram.com" not in href.lower() and href not in candidate_urls:
-                        candidate_urls.append(href)
-                time.sleep(0.4)
-    except Exception as e:
-        return {"Handle": clean, "Email": "", "Source": f"Search rate-limited: {e}"}
+    for r in results:
+        title = r.get("title", "")
+        body = r.get("body", "")
+        href = r.get("href", "")
+        snippet_combo = f"{title} {body} {href}"
+        collected_text.append(snippet_combo)
 
-    # 2. Deep-scan top linked websites / Linktrees found in search
-    if deep_scan_links:
-        for url in candidate_urls[:3]:
-            page_emails = scan_webpage_for_email(url)
-            if page_emails:
-                return {
-                    "Handle": clean,
-                    "Email": ", ".join(page_emails[:2]),
-                    "Source": url
-                }
+        if href:
+            classify_url(href, socials)
+            if "instagram.com" not in href.lower() and href not in urls_to_scan:
+                urls_to_scan.append(href)
 
-    return {"Handle": clean, "Email": "", "Source": "Not found publicly"}
+        snippet_emails = extract_valid_emails(snippet_combo)
+        if snippet_emails and not found_emails:
+            found_emails = snippet_emails
+            email_source = href or "Search Snippet"
 
-
-st.title("Public Instagram Email & Source Research Portal")
-st.write("Upload a CSV or Excel sheet containing Instagram handles or profile URLs to find publicly listed emails and their sources.")
-
-uploaded_file = st.file_uploader("Upload CSV or Excel File", type=["csv", "xlsx"])
-
-if uploaded_file:
-    df = pd.read_csv(uploaded_file) if uploaded_file.name.endswith(".csv") else pd.read_excel(uploaded_file)
-    st.write(f"**Loaded {len(df):,} rows.** Preview:")
-    st.dataframe(df.head(5), use_container_width=True)
-
-    col1, col2, col3, col4 = st.columns(4)
-    with col1:
-        handle_col = st.selectbox("Select Instagram Handle Column", df.columns)
-    with col2:
-        start_row = st.number_input("Start Row (0-indexed)", min_value=0, max_value=max(0, len(df) - 1), value=0)
-    with col3:
-        batch_size = st.number_input("Rows to Process in This Batch", min_value=1, max_value=5000, value=min(200, len(df)))
-    with col4:
-        workers = st.slider("Parallel Workers", min_value=1, max_value=8, value=4)
-
-    deep_scan = st.checkbox("Deep-scan linked websites & Linktrees (slower, finds more emails)", value=True)
-
-    if st.button("Start Deep Research", type="primary"):
-        end_row = min(start_row + batch_size, len(df))
-        subset = df.iloc[start_row:end_row].copy()
-        handles = subset[handle_col].fillna("").tolist()
-
-        results_map = {}
-        progress_bar = st.progress(0)
-        status_text = st.empty()
-
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            future_to_idx = {
-                executor.submit(research_handle, h, deep_scan): idx
-                for idx, h in enumerate(handles)
-            }
-
-            completed = 0
-            for future in as_completed(future_to_idx):
-                idx = future_to_idx[future]
-                results_map[idx] = future.result()
-                completed += 1
-                progress_bar.progress(completed / len(handles))
-                status_text.text(f"Processed {completed} / {len(handles)} accounts...")
-
-        ordered_results = [results_map[i] for i in range(len(handles))]
-        res_df = pd.DataFrame(ordered_results)
-
-        subset["Found_Email"] = res_df["Email"].values
-        subset["Email_Source"] = res_df["Source"].values
-
-        found_count = (subset["Found_Email"] != "").sum()
-        st.success(f"Done! Found public emails for {found_count} out of {len(subset)} accounts.")
-        st.dataframe(subset, use_container_width=True)
-
-        csv_data = subset.to_csv(index=False).encode("utf-8")
-        st.download_button(
-            label="Download Enriched CSV",
-            data=csv_data,
-            file_name=f"enriched_ig_emails_{start_row}_to_{end_row}.csv",
-            mime="text/csv"
-        )
+    # Prioritize Linktree / Bio pages and personal websites for deep scanning
+    prioritized_urls = []
+    for key in ["Linktree_Bio", "Website", "YouTube", "Facebook"]:
+        if socials[key] and socials[key] not in prioritized_urls:
+            prioritized_urls.append(socials[key])
+    for u in urls_to_scan:
