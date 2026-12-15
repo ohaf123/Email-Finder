@@ -62,7 +62,7 @@ def clean_handle(raw_value: str) -> str:
     return text
 
 
-def extract_valid_emails(text: str) -> list[str]:
+def extract_valid_emails(text: str) -> list:
     if not text:
         return []
     normalized = re.sub(r"\s*[\[\(]?\s*at\s*[\]\)]?\s*", "@", text, flags=re.I)
@@ -125,7 +125,7 @@ def classify_url(url: str, socials: dict):
             socials["Website"] = url
 
 
-def safe_ddgs_search(query: str, max_results: int = 6) -> list[dict]:
+def safe_ddgs_search(query: str, max_results: int = 6) -> list:
     for attempt in range(3):
         try:
             with SEARCH_LOCK:
@@ -137,7 +137,7 @@ def safe_ddgs_search(query: str, max_results: int = 6) -> list[dict]:
     return []
 
 
-def scrape_page_deep(url: str) -> tuple[list[str], list[str], str]:
+def scrape_page_deep(url: str):
     try:
         resp = requests.get(url, headers=get_headers(), timeout=8, allow_redirects=True)
         if resp.status_code != 200:
@@ -159,6 +159,20 @@ def scrape_page_deep(url: str) -> tuple[list[str], list[str], str]:
         return list(dict.fromkeys(emails)), list(dict.fromkeys(outbound_links)), visible_text[:4000]
     except Exception:
         return [], [], ""
+
+
+def scan_linktree_sublinks(out_links: list, socials: dict, collected_text: list):
+    skip_domains = ["instagram.com", "facebook.com", "tiktok.com", "youtube.com", "twitter.com", "x.com", "spotify.com", "apple.com"]
+    for sub_link in out_links[:3]:
+        if any(s in sub_link.lower() for s in skip_domains):
+            continue
+        sub_emails, _, sub_text = scrape_page_deep(sub_link)
+        collected_text.append(sub_text)
+        if sub_emails:
+            if not socials["Website"]:
+                socials["Website"] = sub_link
+            return sub_emails, sub_link
+    return [], ""
 
 
 def research_account(handle: str, extra_name: str = "") -> dict:
@@ -223,15 +237,3 @@ def research_account(handle: str, extra_name: str = "") -> dict:
             prioritized_urls.append(u)
 
     for url in prioritized_urls[:4]:
-        page_emails, out_links, page_text = scrape_page_deep(url)
-        collected_text.append(page_text)
-
-        for link in out_links:
-            classify_url(link, socials)
-
-        if page_emails and not found_emails:
-            found_emails = page_emails
-            email_source = url
-
-        if any(b in url.lower() for b in ["linktr.ee", "beacons.ai", "stan.store"]) and not found_emails:
-            for sub_link in out_links[:3]:
